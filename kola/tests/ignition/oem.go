@@ -28,6 +28,8 @@ const (
 	oemPlaceholder   string = "@OEM@"
 	oldOEMMountpoint string = "/usr/share/oem"
 	newOEMMountpoint string = "/oem"
+	linuxAppendPlaceholder string = "@LINUX_APPEND@"
+	oemLinuxAppend         string = "flatcar.autologin systemd.default_device_timeout_sec=300 rd.retry=300 rd.timeout=300"
 
 	regularButaneConfigTemplate string = `---
 variant: flatcar
@@ -43,7 +45,7 @@ storage:
       overwrite: true
       contents:
         inline: |
-          set linux_append="flatcar.autologin"
+          set linux_append="@LINUX_APPEND@"
           # Needed if --qemu-skip-mangle is not set
           set linux_console="console=ttyS0,115200"
 `
@@ -57,7 +59,7 @@ storage:
       overwrite: true
       contents:
         inline: |
-          set linux_append="flatcar.autologin"
+          set linux_append="@LINUX_APPEND@"
           # Needed if --qemu-skip-mangle is not set
           set linux_console="console=ttyS0,115200"
 `
@@ -71,6 +73,10 @@ func withNewOEMMountpoint(template string) string {
 	return strings.Replace(template, oemPlaceholder, newOEMMountpoint, -1)
 }
 
+func withLinuxAppend(template string) string {
+	return strings.Replace(template, linuxAppendPlaceholder, oemLinuxAppend, -1)
+}
+
 func init() {
 	register.Register(&register.Test{
 		Name:        "cl.ignition.oem.regular",
@@ -80,7 +86,7 @@ func init() {
 		// This test overwrites the grub.cfg which does not work on cloud environments after reboot
 		Platforms:  []string{"qemu", "qemu-unpriv"},
 		MinVersion: semver.Version{Major: 3549},
-		UserData:   conf.Butane(withOldOEMMountpoint(regularButaneConfigTemplate)),
+		UserData:   conf.Butane(withLinuxAppend(withOldOEMMountpoint(regularButaneConfigTemplate))),
 	})
 	register.Register(&register.Test{
 		Name:        "cl.ignition.oem.regular.new",
@@ -90,7 +96,7 @@ func init() {
 		// This test overwrites the grub.cfg which does not work on cloud environments after reboot
 		Platforms:  []string{"qemu", "qemu-unpriv"},
 		MinVersion: semver.Version{Major: 3620},
-		UserData:   conf.Butane(withNewOEMMountpoint(regularButaneConfigTemplate)),
+		UserData:   conf.Butane(withLinuxAppend(withNewOEMMountpoint(regularButaneConfigTemplate))),
 	})
 	register.Register(&register.Test{
 		// Check new behavior from https://github.com/flatcar/bootengine/pull/58
@@ -102,7 +108,7 @@ func init() {
 		// This test overwrites the grub.cfg which does not work on cloud environments after reboot
 		Platforms:  []string{"qemu", "qemu-unpriv"},
 		MinVersion: semver.Version{Major: 3550},
-		UserData:   conf.Butane(withOldOEMMountpoint(indirectButaneConfigTemplate)),
+		UserData:   conf.Butane(withLinuxAppend(withOldOEMMountpoint(indirectButaneConfigTemplate))),
 	})
 	register.Register(&register.Test{
 		// Check new behavior from https://github.com/flatcar/bootengine/pull/58
@@ -114,7 +120,7 @@ func init() {
 		// This test overwrites the grub.cfg which does not work on cloud environments after reboot
 		Platforms:  []string{"qemu", "qemu-unpriv"},
 		MinVersion: semver.Version{Major: 3620},
-		UserData:   conf.Butane(withNewOEMMountpoint(indirectButaneConfigTemplate)),
+		UserData:   conf.Butane(withLinuxAppend(withNewOEMMountpoint(indirectButaneConfigTemplate))),
 	})
 	register.Register(&register.Test{
 		Name:        "cl.ignition.oem.reuse",
@@ -125,7 +131,7 @@ func init() {
 		Platforms:  []string{"qemu", "qemu-unpriv"},
 		MinVersion: semver.Version{Major: 2983},
 		// Using CLC format here also covers the ign-converter case
-		UserData: conf.ContainerLinuxConfig(`storage:
+		UserData: conf.ContainerLinuxConfig(fmt.Sprintf(`storage:
   filesystems:
      - name: oem
        mount:
@@ -137,7 +143,7 @@ func init() {
       mode: 0644
       contents:
         inline: |
-          set linux_append="flatcar.autologin"`),
+          set linux_append="%s"`, oemLinuxAppend)),
 	})
 	register.Register(&register.Test{
 		Name:        "cl.ignition.oem.wipe",
@@ -149,7 +155,7 @@ func init() {
 		// More details: https://github.com/flatcar/Flatcar/issues/514.
 		Platforms: []string{"qemu", "qemu-unpriv"},
 		// Using CLC format here also covers the ign-converter case
-		UserData: conf.ContainerLinuxConfig(`storage:
+		UserData: conf.ContainerLinuxConfig(fmt.Sprintf(`storage:
   filesystems:
      - name: oem
        mount:
@@ -163,7 +169,7 @@ func init() {
       mode: 0644
       contents:
         inline: |
-          set linux_append="flatcar.autologin"`),
+          set linux_append="%s"`, oemLinuxAppend)),
 	})
 }
 
@@ -177,9 +183,9 @@ func reusePartitionNew(c cluster.TestCluster) {
 
 // reusePartition asserts that even if the config uses a different fs format, we keep using `btrfs`.
 func reusePartition(c cluster.TestCluster, oemMountpoint string) {
-	grub := c.MustSSH(c.Machines()[0], fmt.Sprintf(`grep -m 1 '^set linux_append="flatcar.autologin"$' %s/grub.cfg`, oemMountpoint))
-	if string(grub) != `set linux_append="flatcar.autologin"` {
-		c.Fatalf("did not find written grub entry: %s", string(grub))
+	grub := strings.TrimSpace(string(c.MustSSH(c.Machines()[0], fmt.Sprintf(`grep -m 1 '^set linux_append=' %s/grub.cfg`, oemMountpoint))))
+	if !strings.Contains(grub, oemLinuxAppend) {
+		c.Fatalf("did not find written grub entry: %s", grub)
 	}
 
 	out := c.MustSSH(c.Machines()[0], `lsblk --output FSTYPE,LABEL,MOUNTPOINT --json | jq -r '.blockdevices | .[] | select(.label=="OEM") | .fstype'`)
