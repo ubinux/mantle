@@ -108,10 +108,11 @@ var (
 	ForceFlatcarKey   bool
 
 	consoleChecks = []struct {
-		desc        string
-		match       *regexp.Regexp
-		skipIfMatch *regexp.Regexp
-		skipFlag    *register.Flag
+		desc         string
+		match        *regexp.Regexp
+		skipIfMatch  *regexp.Regexp
+		resetIfMatch *regexp.Regexp
+		skipFlag     *register.Flag
 	}{
 		{
 			desc:     "emergency shell",
@@ -128,8 +129,11 @@ var (
 			match: regexp.MustCompile("Oops:"),
 		},
 		{
-			desc:  "kernel warning",
-			match: regexp.MustCompile(`WARNING: CPU: \d+ PID: \d+ at (.+)`),
+			desc: "kernel warning",
+			// WARN can print its message between "cut here" and the WARNING header.
+			match: regexp.MustCompile(`(?s:------------\[ cut here \]------------.*?)?WARNING: CPU: \d+ PID: \d+ at (.+)`),
+			// Ignore missing DTB warnings because Flatcar doesn't use them yet.
+			skipIfMatch: regexp.MustCompile(`No '#(address|size)-cells' in root node`),
 		},
 		{
 			desc:  "failure of disk under I/O",
@@ -143,9 +147,10 @@ var (
 		},
 		{
 			// https://github.com/coreos/bugs/issues/2065
-			desc:        "excessive bonding link status messages",
-			match:       regexp.MustCompile("(?s:link status up for interface [^,]+, enabling it in [0-9]+ ms.*?){3}"),
-			skipIfMatch: regexp.MustCompile("(bond.*? link status definitely up for interface)|(bond.*? first active interface up)|(bond.*? Gained carrier)|(bond.*? link becomes ready)"),
+			// A recovery excuses preceding bursts, but not a subsequent burst.
+			desc:         "excessive bonding link status messages",
+			match:        regexp.MustCompile("(?s:link status up for interface [^,]+, enabling it in [0-9]+ ms.*?){3}"),
+			resetIfMatch: regexp.MustCompile("(bond.*? link status definitely up for interface)|(bond.*? first active interface up)|(bond.*? Gained carrier)|(bond.*? link becomes ready)"),
 		},
 		{
 			// https://github.com/coreos/bugs/issues/2180
@@ -202,9 +207,7 @@ var (
 			skipFlag: &[]register.Flag{register.NoVerityCorruptionCheck}[0],
 		},
 		{
-			// With regexp in Go we can't do a Perl lookahead to exclude sr0 matches in the regular expression
-			// (would be 'dev (?!(sr0),).*, sector' and '(device|dev) (?!(sr0),).*, logical'),
-			// therefore, we just silence any found matches if the sr0 match was also around
+			// Go regexps cannot exclude sr0 with lookahead, so filter individual matches.
 			desc:        "disk I/O errors",
 			match:       regexp.MustCompile(`blk_update_request: I/O error, dev .*, sector \d+|Buffer I/O error on (device|dev) .*, logical block \d+|EXT4-fs warning \(device .*\): .*:\d+: I/O error .* writing to inode \d+`),
 			skipIfMatch: regexp.MustCompile(`blk_update_request: I/O error, dev sr0, sector \d+|Buffer I/O error on (device|dev) sr0, logical block \d+`),
@@ -243,15 +246,15 @@ func SkipSecureboot(_ semver.Version, imageVersion, channel, arch, platform stri
 	return Options.EnableSecureboot
 }
 
-// SkipUnavailableSysext excludes Flatcar release builds and development builds
+// SkipUnavailableBincache excludes Flatcar release builds and development builds
 // that have not been uploaded to bincache. Other distributions are unaffected.
-func SkipUnavailableSysext(imageVersion, arch string) bool {
+func SkipUnavailableBincache(imageVersion, arch string) bool {
 	if Options.Distribution != "cl" {
 		return false
 	}
 
 	if _, metadata, ok := strings.Cut(imageVersion, "+"); !ok || metadata == "" {
-		plog.Infof("Skipping sysext test: %q is not a development image", imageVersion)
+		plog.Infof("Skipping test: %q is not a development image", imageVersion)
 		return true
 	}
 
@@ -259,12 +262,12 @@ func SkipUnavailableSysext(imageVersion, arch string) bool {
 	client := &http.Client{Timeout: 60 * time.Second}
 	reply, err := client.Head(url)
 	if err != nil {
-		plog.Infof("Skipping sysext test: checking %s: %v", url, err)
+		plog.Infof("Skipping test: checking %s: %v", url, err)
 		return true
 	}
 	defer reply.Body.Close()
 	if reply.StatusCode != http.StatusOK {
-		plog.Infof("Skipping sysext test: %s returned %s", url, reply.Status)
+		plog.Infof("Skipping test: %s returned %s", url, reply.Status)
 		return true
 	}
 	return false
@@ -328,7 +331,7 @@ func hasPattern(patterns []string) bool {
 func FilterTests(tests map[string]*register.Test, patterns []string, channel, offering string, pltfrm string, version semver.Version, imageVersion string) (map[string]*register.Test, error) {
 	r := make(map[string]*register.Test)
 	// The image and architecture are fixed for this filtering pass.
-	sysextChecked, skipSysext := false, false
+	bincacheChecked, skipBincache := false, false
 
 	checkPlatforms := []string{pltfrm}
 
@@ -416,12 +419,12 @@ func FilterTests(tests map[string]*register.Test, patterns []string, channel, of
 			if t.SkipFunc != nil && t.SkipFunc(version, imageVersion, channel, architecture(pltfrm), pltfrm) {
 				continue
 			}
-			if t.RequiresSysext {
-				if !sysextChecked {
-					skipSysext = SkipUnavailableSysext(imageVersion, architecture(pltfrm))
-					sysextChecked = true
+			if t.RequiresBincache {
+				if !bincacheChecked {
+					skipBincache = SkipUnavailableBincache(imageVersion, architecture(pltfrm))
+					bincacheChecked = true
 				}
-				if skipSysext {
+				if skipBincache {
 					continue
 				}
 			}
@@ -811,20 +814,24 @@ func ScpKolet(c cluster.TestCluster, mArch string) {
 
 // CheckConsole checks some console output for badness and returns short
 // descriptions of any badness it finds. If t is specified, its flags are
-// respected.
+// respected. Exclusions apply to individual matches; recovery messages reset
+// checks that allow preceding failures to recover.
 func CheckConsole(output []byte, t *register.Test) []string {
 	var ret []string
 	for _, check := range consoleChecks {
 		if check.skipFlag != nil && t != nil && t.HasFlag(*check.skipFlag) {
 			continue
 		}
-		match := check.match.FindSubmatch(output)
-		if match != nil {
-			if check.skipIfMatch != nil {
-				skipMatch := check.skipIfMatch.FindSubmatch(output)
-				if skipMatch != nil {
-					continue
-				}
+		checkOutput := output
+		if check.resetIfMatch != nil {
+			resets := check.resetIfMatch.FindAllIndex(checkOutput, -1)
+			if len(resets) > 0 {
+				checkOutput = checkOutput[resets[len(resets)-1][1]:]
+			}
+		}
+		for _, match := range check.match.FindAllSubmatch(checkOutput, -1) {
+			if check.skipIfMatch != nil && check.skipIfMatch.Match(match[0]) {
+				continue
 			}
 			badness := check.desc
 			if len(match) > 1 {
@@ -832,6 +839,7 @@ func CheckConsole(output []byte, t *register.Test) []string {
 				badness += fmt.Sprintf(" (%s)", match[1])
 			}
 			ret = append(ret, badness)
+			break
 		}
 	}
 	return ret
